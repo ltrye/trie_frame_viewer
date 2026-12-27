@@ -15,7 +15,11 @@ class MediaWorker final : public QObject {
     enum class RequestKind { Seek, Playback, Preview };
     explicit MediaWorker(QObject* parent = nullptr);
     ~MediaWorker() override;
-    void open(const QString& path, quint64 generation, qint64 cacheBudget, qint64 audioBudget);
+    void open(const QString& path, quint64 generation, qint64 cacheBudget, qint64 audioBudget,
+              quint64 openSerial = 0);
+    bool hasCachedFrame(quint64 generation, int index) const {
+        return m_frames.contains(generation, index);
+    }
     quint64 reserveRequestSerial();
     quint64 seek(int index, quint64 epoch = 0, int direction = 1, RequestKind kind = RequestKind::Seek,
                  quint64 requestSerial = 0);
@@ -30,6 +34,7 @@ class MediaWorker final : public QObject {
     void cacheUpdated(quint64 generation, qint64 bytes, QVariantList ranges);
     void audioReady(quint64 generation, QByteArray pcm);
     void failed(quint64 generation, QString error);
+    void frameFailed(quint64 generation, quint64 requestSerial, QString error);
     void warning(quint64 generation, QString message);
 
   private:
@@ -45,10 +50,12 @@ class MediaWorker final : public QObject {
     RequestKind m_requestKind = RequestKind::Seek;
     bool m_openPending = false;
     bool m_cachedRequest = false, m_hintPending = false;
+    bool m_finePreview = false;
     bool m_playing = false, m_loop = false;
     int m_rangeFirst = 0, m_rangeLast = -1;
     int m_lastHint = 0;
     quint64 m_serial = 0, m_requestedSerial = 0;
+    quint64 m_openSerial = 0;
     qint64 m_audioBudget = 64 * 1024 * 1024;
     std::atomic<qint64> m_budget{512 * 1024 * 1024};
     std::atomic<quint64> m_revision{0};

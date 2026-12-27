@@ -17,6 +17,8 @@ class Preferences final : public QObject {
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY volumeChanged)
     Q_PROPERTY(QString theme READ theme WRITE setTheme NOTIFY themeChanged)
     Q_PROPERTY(bool debugMode READ debugMode WRITE setDebugMode NOTIFY debugModeChanged)
+    Q_PROPERTY(bool keepRunningInBackground READ keepRunningInBackground WRITE setKeepRunningInBackground
+                   NOTIFY keepRunningInBackgroundChanged)
     Q_PROPERTY(QVariantList actions READ actions NOTIFY shortcutsChanged)
     Q_PROPERTY(QVariantMap shortcuts READ shortcuts NOTIFY shortcutsChanged)
     Q_PROPERTY(QVariantList playbackSpeeds READ playbackSpeeds CONSTANT)
@@ -38,6 +40,7 @@ class Preferences final : public QObject {
     double volume() const;
     QString theme() const;
     bool debugMode() const;
+    bool keepRunningInBackground() const;
     QVariantList actions() const;
     QVariantMap shortcuts() const;
     QVariantList playbackSpeeds() const;
@@ -52,6 +55,7 @@ class Preferences final : public QObject {
     void setVolume(double value);
     void setTheme(const QString& value);
     void setDebugMode(bool enabled);
+    void setKeepRunningInBackground(bool enabled);
     Q_INVOKABLE void setShortcut(const QString& id, const QString& shortcut);
     Q_INVOKABLE void resetShortcuts();
     Q_INVOKABLE void toggleMute();
@@ -63,6 +67,7 @@ class Preferences final : public QObject {
     void volumeChanged();
     void themeChanged();
     void debugModeChanged();
+    void keepRunningInBackgroundChanged();
     void shortcutsChanged();
 
   private:

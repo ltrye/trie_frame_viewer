@@ -22,8 +22,9 @@ class Decoder {
   public:
     Decoder();
     ~Decoder();
+    void close();
     bool open(const QString& path, QString& error, int threads = 2, bool hardware = false,
-              int hardwareMinimumPixels = 0);
+              int hardwareMinimumPixels = 0, quint64 traceRequest = 0);
     const MediaInfo& info() const;
     static QStringList imageSequenceFiles(const QString& path);
     QImage frame(int index, QString& error, const std::function<bool()>& cancelled = {});

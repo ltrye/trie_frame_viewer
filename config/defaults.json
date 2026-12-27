@@ -28,6 +28,7 @@
   },
   "theme": "dark",
   "debugMode": false,
+  "keepRunningInBackground": false,
   "debugRefreshIntervalMs": 500,
   "fineScrubPixelsPerFrame": 12,
   "scrubPixelsPerFrame": 3,

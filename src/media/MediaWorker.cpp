@@ -1,4 +1,5 @@
 #include "MediaWorker.h"
+#include "ColdScrubPolicy.h"
 #include "PlaybackTrace.h"
 #include "PrefetchPlanner.h"
 #include <QElapsedTimer>
@@ -11,19 +12,24 @@ MediaWorker::MediaWorker(QObject* parent) : QObject(parent) {
     m_thread = std::jthread([this](std::stop_token stop) { run(stop); });
 }
 MediaWorker::~MediaWorker() {
-    m_thread.request_stop();
-    m_revision.fetch_add(1);
+    {
+        std::lock_guard lock(m_mutex);
+        m_thread.request_stop();
+        m_revision.fetch_add(1);
+    }
     m_wake.notify_all();
     m_thread.join();
 }
-void MediaWorker::open(const QString& path, quint64 generation, qint64 budget, qint64 audioBudget) {
+void MediaWorker::open(const QString& path, quint64 generation, qint64 budget, qint64 audioBudget,
+                       quint64 openSerial) {
     {
         std::lock_guard lock(m_mutex);
         m_frames.invalidate(generation);
         m_path = path;
         m_generation = generation;
         m_openPending = true;
-        m_requested = 0;
+        m_openSerial = openSerial;
+        m_requested = -1;
         m_cachedRequest = false;
         m_lastHint = 0;
         m_direction = 1;
@@ -37,8 +43,8 @@ void MediaWorker::open(const QString& path, quint64 generation, qint64 budget, q
         m_revision.fetch_add(1);
         m_requestRevision.fetch_add(1);
         m_speculationRevision.fetch_add(1);
+        tracePlayback("open.workerQueued", openSerial);
     }
-    tracePlayback("source.open", 0, -1, qint64(generation));
     m_wake.notify_one();
 }
 quint64 MediaWorker::reserveRequestSerial() {
@@ -55,6 +61,9 @@ quint64 MediaWorker::seek(int index, quint64 epoch, int direction, RequestKind k
         generation = m_generation;
         tracePlayback("request", serial, index, int(kind));
         cached = m_frames.get(generation, index);
+        if (m_requested >= 0 && !m_cachedRequest)
+            tracePlayback("worker.superseded", m_requestedSerial, m_requested);
+        m_finePreview = std::abs(index - m_lastHint) <= m_fineScrubFrames;
         if (cached.isNull() || (direction < 0 ? -1 : 1) != m_direction ||
             std::abs(index - m_lastHint) > m_retargetFrames)
             m_speculationRevision.fetch_add(1);
@@ -87,7 +96,10 @@ void MediaWorker::setPlaybackRange(int first, int last, bool playing, bool loop)
     m_wake.notify_one();
 }
 void MediaWorker::setBudget(qint64 value) {
-    m_budget = value;
+    {
+        std::lock_guard lock(m_mutex);
+        m_budget = value;
+    }
     m_wake.notify_one();
 }
 void MediaWorker::setDecodeOptions(int threads, bool hardware, int minimumPixels, int prefetchDelayMs,
@@ -102,8 +114,9 @@ void MediaWorker::setDecodeOptions(int threads, bool hardware, int minimumPixels
 void MediaWorker::run(std::stop_token stop) {
     Decoder decoder;
     PrefetchPlanner planner;
+    ColdScrubPolicy coldScrub;
     std::jthread audioThread;
-    quint64 generation = 0, sourceRevision = 0;
+    quint64 generation = 0, sourceRevision = 0, openSerial = 0, deferredSerial = 0;
     quint64 publishedRevision = std::numeric_limits<quint64>::max();
     int anchor = 0, direction = 1, minimum = 0, maximum = -1;
     bool valid = false, prefilling = false, playing = false, loop = false;
@@ -134,7 +147,7 @@ void MediaWorker::run(std::stop_token stop) {
     };
     while (!stop.stop_requested()) {
         QString path;
-        bool opening, hint, cachedRequest;
+        bool opening, hint, cachedRequest, finePreview;
         int requested;
         qint64 audioBudget = 0;
         quint64 epoch, requestRevision, serial;
@@ -148,17 +161,36 @@ void MediaWorker::run(std::stop_token stop) {
                 });
             if (stop.stop_requested())
                 break;
+            if (!m_openPending && m_requested >= 0 && m_requestKind == RequestKind::Preview &&
+                !m_cachedRequest && !m_frames.contains(m_generation, m_requested)) {
+                const auto now = ColdScrubPolicy::Clock::now();
+                const auto deadline = coldScrub.deadline(m_epoch, m_finePreview);
+                if (now < deadline) {
+                    if (deferredSerial != m_requestedSerial) {
+                        deferredSerial = m_requestedSerial;
+                        const auto wait =
+                            std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+                        tracePlayback("preview.defer", m_requestedSerial, m_requested, wait.count());
+                    }
+                    // Leave the target in the mailbox. A cache hit or exact seek
+                    // can replace it and wake us before the deadline.
+                    m_wake.wait_until(lock, deadline);
+                    continue;
+                }
+            }
             opening = m_openPending;
             if (opening) {
                 path = m_path;
                 generation = m_generation;
                 audioBudget = m_audioBudget;
+                openSerial = m_openSerial;
                 m_openPending = false;
                 sourceRevision = m_revision;
             }
             requested = m_requested;
             m_requested = -1;
             cachedRequest = m_cachedRequest;
+            finePreview = m_finePreview;
             serial = m_requestedSerial;
             hint = m_hintPending;
             m_hintPending = false;
@@ -171,18 +203,30 @@ void MediaWorker::run(std::stop_token stop) {
             maximum = m_rangeLast;
             loop = m_loop;
         }
-        const bool budgetChanged = appliedBudget != m_budget;
-        appliedBudget = m_budget;
+        const auto budget = m_budget.load();
+        const bool budgetChanged = appliedBudget != budget;
+        appliedBudget = budget;
         if (budgetChanged)
             m_frames.setBudget(generation, appliedBudget, anchor);
         auto sourceCancelled = [&] { return stop.stop_requested() || sourceRevision != m_revision; };
         if (opening) {
+            tracePlayback("open.workerBegin", openSerial);
+            coldScrub = {};
             valid = prefilling = false;
             m_frames.reset(generation, appliedBudget);
             publishedRevision = std::numeric_limits<quint64>::max();
             publish(true);
+            if (path.isEmpty()) {
+                decoder.close();
+                if (audioThread.joinable()) {
+                    audioThread.request_stop();
+                    audioThread.join();
+                }
+                continue;
+            }
             QString error;
-            if (!decoder.open(path, error, m_decoderThreads, m_hardware, m_hardwareMinimumPixels)) {
+            if (!decoder.open(path, error, m_decoderThreads, m_hardware, m_hardwareMinimumPixels,
+                              openSerial)) {
                 if (!sourceCancelled())
                     emit failed(generation, error);
                 continue;
@@ -190,10 +234,12 @@ void MediaWorker::run(std::stop_token stop) {
             if (sourceCancelled())
                 continue;
             anchor = 0;
-            auto image = decoder.videoFrame(0, error, sourceCancelled);
-            if (image.isNull() && m_hardware && !sourceCancelled() &&
-                decoder.open(path, error, m_decoderThreads, false))
-                image = decoder.videoFrame(0, error, sourceCancelled);
+            auto image = decoder.videoFrame(0, error, sourceCancelled, {}, {}, openSerial);
+            if (image.isNull() && m_hardware && !sourceCancelled()) {
+                tracePlayback("open.retrySoftware", openSerial);
+                if (decoder.open(path, error, m_decoderThreads, false, 0, openSerial))
+                    image = decoder.videoFrame(0, error, sourceCancelled, {}, {}, openSerial);
+            }
             if (sourceCancelled())
                 continue;
             if (image.isNull()) {
@@ -202,9 +248,10 @@ void MediaWorker::run(std::stop_token stop) {
             }
             valid = true;
             m_frames.insert(generation, 0, image, 0);
+            tracePlayback("open.videoReady", openSerial, 0, decoder.info().decodeBackend == "D3D11VA");
             emit opened(generation, decoder.info());
             frameBytes = image.sizeInBytes();
-            emit decoded(generation, 0, 0, image.forRequest(0, 0), 0);
+            emit decoded(generation, 0, 0, image.forRequest(openSerial, 0), openSerial);
             if (decoder.info().variableRate)
                 emit warning(generation, "Variable-rate footage detected. This preview uses the nominal "
                                          "frame rate; use a constant-rate playblast for precise bookmarks.");
@@ -212,20 +259,22 @@ void MediaWorker::run(std::stop_token stop) {
                 audioThread.request_stop();
                 audioThread.join();
             }
-            audioThread = std::jthread(
-                [this, path, audioBudget, generation, sourceRevision, stop](std::stop_token audioStop) {
-                    auto cancelled = [&] {
-                        return audioStop.stop_requested() || stop.stop_requested() ||
-                               sourceRevision != m_revision;
-                    };
-                    QString warningText;
-                    auto pcm = Decoder::decodeAudio(path, audioBudget, cancelled, warningText);
-                    if (cancelled())
-                        return;
-                    emit audioReady(generation, pcm);
-                    if (!warningText.isEmpty())
-                        emit warning(generation, warningText);
-                });
+            audioThread = std::jthread([this, path, audioBudget, generation, sourceRevision, stop,
+                                        openSerial](std::stop_token audioStop) {
+                auto cancelled = [&] {
+                    return audioStop.stop_requested() || stop.stop_requested() ||
+                           sourceRevision != m_revision;
+                };
+                QString warningText;
+                tracePlayback("open.audio.begin", openSerial);
+                auto pcm = Decoder::decodeAudio(path, audioBudget, cancelled, warningText);
+                tracePlayback("open.audio.end", openSerial, -1, pcm.size());
+                if (cancelled())
+                    return;
+                emit audioReady(generation, pcm);
+                if (!warningText.isEmpty())
+                    emit warning(generation, warningText);
+            });
             quietDelay = 0;
             planWindow();
             publish(true);
@@ -235,13 +284,11 @@ void MediaWorker::run(std::stop_token stop) {
             continue;
         if (requested >= 0) {
             quietClock.restart();
-            const int previousAnchor = anchor;
             anchor = std::clamp(requested, 0, decoder.info().frameCount - 1);
-            quietDelay = playing || kind == RequestKind::Playback ||
-                                 (kind == RequestKind::Preview &&
-                                  std::abs(anchor - previousAnchor) <= m_fineScrubFrames)
-                             ? 0
-                             : m_prefetchDelayMs.load();
+            quietDelay =
+                playing || kind == RequestKind::Playback || (kind == RequestKind::Preview && finePreview)
+                    ? 0
+                    : m_prefetchDelayMs.load();
             planWindow();
             if (!cachedRequest) {
                 tracePlayback("worker.begin", serial, anchor);
@@ -249,6 +296,11 @@ void MediaWorker::run(std::stop_token stop) {
                 QString error;
                 auto image = m_frames.get(generation, anchor);
                 if (image.isNull()) {
+                    if (cancelled())
+                        continue;
+                    const auto started = ColdScrubPolicy::Clock::now();
+                    if (kind == RequestKind::Preview)
+                        coldScrub.start(epoch, started);
                     emit decodeStarted(serial, anchor);
                     if (kind == RequestKind::Playback && direction < 0)
                         image = decoder.videoFrame(
@@ -263,6 +315,8 @@ void MediaWorker::run(std::stop_token stop) {
                             serial);
                     else
                         image = decoder.videoFrame(anchor, error, cancelled, {}, {}, serial);
+                    if (kind == RequestKind::Preview && !image.isNull() && !cancelled())
+                        coldScrub.observe(ColdScrubPolicy::Clock::now() - started);
                 }
                 if (cancelled()) {
                     tracePlayback("worker.cancelled", serial, anchor);
@@ -272,8 +326,8 @@ void MediaWorker::run(std::stop_token stop) {
                     m_frames.insert(generation, anchor, image, anchor);
                     tracePlayback("worker.delivered", serial, anchor);
                     emit decoded(generation, epoch, anchor, image.forRequest(serial, anchor), serial);
-                } else if (!error.isEmpty())
-                    emit warning(generation, error);
+                } else
+                    emit frameFailed(generation, serial, error);
             }
             if (coverageClock.elapsed() >= 100)
                 publish();

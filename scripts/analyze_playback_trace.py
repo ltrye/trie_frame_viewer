@@ -37,12 +37,77 @@ def summarize(events):
         "inputToGui": duration("input", "gui.accepted"),
         "inputToPresentationQueue": duration("input", "present.queued"),
         "workerQueueWait": duration("request", "worker.begin"),
-        "foregroundDecode": duration("decode.begin", "decode.end"),
+        "foregroundDecode": stats([stages["decode.end"] - stages["decode.begin"]
+                                   for stages in groups.values()
+                                   if "worker.begin" in stages and "decode.end" in stages]),
         "audioSetup": stats(audio["audio.setup"]), "audioStop": stats(audio["audio.stop"]),
         "maxPresentationGapMs": max((b-a for a, b in zip(presented, presented[1:])), default=0) / 1000,
         "pixelBytesConstructed": sum(event["value"] for event in events if event["stage"] == "pixels.end"),
         "uploadBytesEnqueued": sum(event["value"] for event in events if event["stage"] == "upload.enqueued"),
     }
+
+
+def summarize_opens(events):
+    by_request = defaultdict(list)
+    by_stage = defaultdict(list)
+    for event in events:
+        by_request[event["request"]].append(event)
+        by_stage[event["stage"]].append(event)
+
+    def ms(start, end):
+        if start is None or end is None or end["tUs"] < start["tUs"]:
+            return None
+        return (end["tUs"] - start["tUs"]) / 1000
+
+    result = []
+    opens = by_stage["open.request"]
+    for i, request in enumerate(opens):
+        stages = defaultdict(list)
+        for event in by_request[request["request"]]:
+            stages[event["stage"]].append(event)
+
+        def first(stage):
+            return next(iter(stages[stage]), None)
+
+        def total(stage):
+            # Retries have separate begin/end pairs. Stage timings may overlap.
+            pairs = zip(stages[stage + ".begin"], stages[stage + ".end"])
+            values = [ms(begin, end) for begin, end in pairs]
+            return sum(values) if values and None not in values else None
+
+        accepted = first("open.firstAccepted")
+        # A restored target or a quick follow-up seek can replace frame zero
+        # before Qt draws. Match any accepted frame for this media open by its
+        # request serial, and stop looking when the next source starts.
+        next_open = opens[i + 1]["tUs"] if i + 1 < len(opens) else float("inf")
+        accepted_serials = {event["request"] for event in by_stage["gui.accepted"]
+                            if accepted and accepted["tUs"] <= event["tUs"] < next_open}
+        presented = next((event for event in by_stage["present.queued"]
+                          if event["request"] in accepted_serials and event["tUs"] < next_open), None)
+        ready = first("open.videoReady")
+        queued = first("open.workerQueued")
+        result.append({
+            "request": request["request"], "project": bool(request["value"]),
+            "failed": bool(stages["open.failed"]), "superseded": bool(stages["open.superseded"]),
+            "backend": ("D3D11VA" if ready["value"] else "Software") if ready else None,
+            "softwareRetries": len(stages["open.retrySoftware"]),
+            "firstAcceptedFrame": accepted["frame"] if accepted else None,
+            "firstQueuedFrame": presented["frame"] if presented else None,
+            "requestToWorkerQueueMs": ms(request, queued),
+            "workerWaitMs": ms(queued, first("open.workerBegin")),
+            "demuxMs": total("open.demux"), "streamProbeMs": total("open.probe"),
+            "codecSetupMs": total("open.codec"), "hardwareDeviceMs": total("open.device"),
+            "sequenceProbeMs": total("open.sequence"),
+            "initialDecodeMs": total("decode"), "gpuDownloadMs": total("download"),
+            "pixelConstructionMs": total("pixels"), "audioPreparationMs": total("open.audio"),
+            "requestToVideoReadyMs": ms(request, ready),
+            "requestToGuiReadyMs": ms(request, first("open.guiReady")),
+            "requestToFirstAcceptedMs": ms(request, accepted),
+            "requestToFirstPresentationQueueMs": ms(request, presented),
+        })
+    app_begin = next(iter(by_stage["app.begin"]), None)
+    ui_ready = next(iter(by_stage["app.uiReady"]), None)
+    return {"appInitializationMs": ms(app_begin, ui_ready), "requests": result}
 
 
 def main():
@@ -66,7 +131,7 @@ def main():
     result = {"trace": str(args.trace), "complete": trace["droppedEvents"] == 0,
               "droppedEvents": trace["droppedEvents"], "events": len(events),
               "presentationMarker": "queued for presentation, not physical monitor display",
-              "overall": summarize(events), "measurementWindows": windows}
+              "opening": summarize_opens(events), "overall": summarize(events), "measurementWindows": windows}
     output = json.dumps(result, indent=2) + "\n"
     if args.output:
         args.output.write_text(output, encoding="utf-8")

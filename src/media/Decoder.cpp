@@ -26,14 +26,23 @@ QString avError(int result) {
 }
 bool openContext(const QString& path, AVMediaType type, AVFormatContext*& format, AVCodecContext*& codec,
                  int& stream, QString& error, int threads = 2, bool hardware = false,
-                 int hardwareMinimumPixels = 0) {
+                 int hardwareMinimumPixels = 0, quint64 traceRequest = 0) {
     const auto utf8 = QDir::fromNativeSeparators(path).toUtf8();
+    if (traceRequest)
+        tracePlayback("open.demux.begin", traceRequest);
     int result = avformat_open_input(&format, utf8.constData(), nullptr, nullptr);
+    if (traceRequest)
+        tracePlayback("open.demux.end", traceRequest, -1, result);
     if (result < 0) {
         error = avError(result);
         return false;
     }
-    if ((result = avformat_find_stream_info(format, nullptr)) < 0) {
+    if (traceRequest)
+        tracePlayback("open.probe.begin", traceRequest);
+    result = avformat_find_stream_info(format, nullptr);
+    if (traceRequest)
+        tracePlayback("open.probe.end", traceRequest, -1, result);
+    if (result < 0) {
         error = avError(result);
         return false;
     }
@@ -47,6 +56,12 @@ bool openContext(const QString& path, AVMediaType type, AVFormatContext*& format
         error = "This codec has no available decoder.";
         return false;
     }
+    if (traceRequest)
+        tracePlayback("open.codec.begin", traceRequest);
+    const auto codecStage = qScopeGuard([&] {
+        if (traceRequest)
+            tracePlayback("open.codec.end", traceRequest);
+    });
     codec = avcodec_alloc_context3(decoder);
     if (!codec) {
         error = "Could not allocate decoder.";
@@ -61,8 +76,16 @@ bool openContext(const QString& path, AVMediaType type, AVFormatContext*& format
             if (config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
                 (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
                 supported = true;
-        if (supported && av_hwdevice_ctx_create(&codec->hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr,
-                                                nullptr, 0) >= 0) {
+        int deviceResult = -1;
+        if (supported) {
+            if (traceRequest)
+                tracePlayback("open.device.begin", traceRequest);
+            deviceResult =
+                av_hwdevice_ctx_create(&codec->hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0);
+            if (traceRequest)
+                tracePlayback("open.device.end", traceRequest, -1, deviceResult);
+        }
+        if (deviceResult >= 0) {
             codec->get_format = [](AVCodecContext*, const AVPixelFormat* formats) {
                 for (const auto* format = formats; *format != AV_PIX_FMT_NONE; ++format)
                     if (*format == AV_PIX_FMT_D3D11)
@@ -140,6 +163,9 @@ struct Decoder::Impl {
 };
 Decoder::Decoder() : d(std::make_unique<Impl>()) {}
 Decoder::~Decoder() = default;
+void Decoder::close() {
+    d.reset();
+}
 const MediaInfo& Decoder::info() const {
     return d->meta;
 }
@@ -163,12 +189,16 @@ QStringList Decoder::imageSequenceFiles(const QString& path) {
     }
     return images;
 }
-bool Decoder::open(const QString& path, QString& error, int threads, bool hardware,
-                   int hardwareMinimumPixels) {
+bool Decoder::open(const QString& path, QString& error, int threads, bool hardware, int hardwareMinimumPixels,
+                   quint64 traceRequest) {
     d = std::make_unique<Impl>();
     d->images = imageSequenceFiles(path);
     if (!d->images.isEmpty()) {
+        if (traceRequest)
+            tracePlayback("open.sequence.begin", traceRequest);
         const QImage first(d->images.first());
+        if (traceRequest)
+            tracePlayback("open.sequence.end", traceRequest);
         if (first.isNull()) {
             error = "Image could not be decoded.";
             return false;
@@ -177,12 +207,15 @@ bool Decoder::open(const QString& path, QString& error, int threads, bool hardwa
         return true;
     }
     if (!openContext(path, AVMEDIA_TYPE_VIDEO, d->format, d->codec, d->stream, error, threads, hardware,
-                     hardwareMinimumPixels)) {
+                     hardwareMinimumPixels, traceRequest)) {
         if (!hardware)
             return false;
         d = std::make_unique<Impl>();
         error.clear();
-        if (!openContext(path, AVMEDIA_TYPE_VIDEO, d->format, d->codec, d->stream, error, threads, false))
+        if (traceRequest)
+            tracePlayback("open.retrySoftware", traceRequest);
+        if (!openContext(path, AVMEDIA_TYPE_VIDEO, d->format, d->codec, d->stream, error, threads, false, 0,
+                         traceRequest))
             return false;
     }
     const auto* s = d->format->streams[d->stream];

@@ -2,7 +2,7 @@ add_library(tfv_core STATIC
     domain/BookmarkModel.cpp domain/BookmarkModel.h
     domain/ProjectDocument.cpp domain/ProjectDocument.h
     media/FrameCache.h media/Decoder.cpp media/Decoder.h
-    media/FrameRepository.h media/PrefetchPlanner.h media/PlaybackTrace.cpp media/PlaybackTrace.h
+    media/FrameRepository.h media/PrefetchPlanner.h media/ColdScrubPolicy.h media/PlaybackTrace.cpp media/PlaybackTrace.h
     media/VideoFrame.cpp media/VideoFrame.h
     media/MediaWorker.cpp media/MediaWorker.h
     media/AudioEngine.cpp media/AudioEngine.h
@@ -25,7 +25,7 @@ target_compile_definitions(tfv_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 if(MSVC)
     target_compile_options(tfv_core PRIVATE /W4 /permissive- /utf-8)
 endif()
-qt_add_executable(TrieFrameViewer WIN32 app/main.cpp
+qt_add_executable(TrieFrameViewer WIN32 app/main.cpp platform/OpenHandoff.cpp platform/OpenHandoff.h
     presentation/VideoItem.cpp presentation/VideoItem.h
     presentation/YuvNode.cpp presentation/YuvNode.h
     presentation/WindowChrome.cpp presentation/WindowChrome.h)
@@ -38,7 +38,7 @@ target_sources(TrieFrameViewer PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/windows.rc")
 qt_add_resources(TrieFrameViewer tfv_branding
     PREFIX "/tfv" BASE "../assets"
     FILES ../assets/branding/fv-icon.svg)
-target_link_libraries(TrieFrameViewer PRIVATE tfv_core Qt6::Quick Qt6::QuickControls2)
+target_link_libraries(TrieFrameViewer PRIVATE tfv_core Qt6::Quick Qt6::QuickControls2 Qt6::Network Qt6::Widgets)
 target_link_libraries(TrieFrameViewer PRIVATE Qt6::GuiPrivate)
 qt_add_shaders(TrieFrameViewer tfv_video_shaders
     BATCHABLE

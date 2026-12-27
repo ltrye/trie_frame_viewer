@@ -12,6 +12,8 @@ Controls.ApplicationWindow {
     required property var preferences
     required property var windowsIntegration
     required property var resourceMonitor
+    property bool backgroundAvailable: false
+    property url externalUrl
     width: Theme.defaultWidth
     height: Theme.defaultHeight
     minimumWidth: Theme.minimumWidth
@@ -112,11 +114,46 @@ Controls.ApplicationWindow {
             mediaDialog.open();
         else if (action === "openProject")
             projectDialog.open();
-        else if (action === "close") {
+        else if (action === "close" || action === "background") {
             allowClose = true;
-            app.close();
+            if (action === "close")
+                Qt.quit();
+            else
+                hideForBackground();
         } else if (action === "drop")
             openUrl(pendingUrl);
+    }
+    function exitApplication() {
+        guarded("close");
+    }
+    function hideForBackground() {
+        cinemaMode = false;
+        finishCinemaTransition.stop();
+        changingCinemaVisibility = false;
+        player.unloadMedia();
+        hide();
+        allowClose = false;
+    }
+    function openExternalUrl(url) {
+        externalUrl = url;
+        externalOpen.restart();
+    }
+    Timer {
+        id: externalOpen
+        interval: 0
+        onTriggered: {
+            if (!String(app.externalUrl).length)
+                return;
+            if (unsaved.visible || app.savingForContinuation || saveDialog.visible || settingsDialog.visible || mediaDialog.visible || projectDialog.visible || relinkDialog.visible || relinkPrompt.visible || exportDialog.visible || exportVideoOptions.visible || exportProgress.visible || aboutDialog.visible || reviewStage.editingBookmark) {
+                interval = 100;
+                restart();
+                return;
+            }
+            interval = 0;
+            app.pendingUrl = app.externalUrl;
+            app.externalUrl = "";
+            app.guarded("drop");
+        }
     }
     function openUrl(url) {
         if (String(url).toLowerCase().endsWith(".tfv") || String(url).toLowerCase().endsWith(".tfv.autosave"))
@@ -175,7 +212,12 @@ Controls.ApplicationWindow {
             player.execute(action);
     }
     onClosing: close => {
-        if (player.dirty && !allowClose) {
+        if (allowClose)
+            return;
+        if (backgroundAvailable && preferences.keepRunningInBackground) {
+            close.accepted = false;
+            guarded("background");
+        } else if (player.dirty) {
             close.accepted = false;
             pendingAction = "close";
             unsaved.open();
@@ -358,6 +400,7 @@ Controls.ApplicationWindow {
         parent: Controls.Overlay.overlay
         preferences: app.preferences
         player: app.player
+        backgroundAvailable: app.backgroundAvailable
         windowsIntegration: app.windowsIntegration
     }
     DropArea {

@@ -2,7 +2,7 @@
 
 A compact Windows desktop player for animation reference footage and playblasts.
 Built with C++20, Qt Quick/QML, and FFmpeg. The current local release baseline is
-**v1.0**, with application version **1.4.1**.
+**v1.0**, with application version **1.4.3**.
 
 ## Download and install
 
@@ -37,6 +37,7 @@ app before updating. The accompanying `.sha256` file verifies the download.
 - Autosave recovery files beside saved projects; save prompts require at least one bookmark and ignore speed changes.
 - Save dialogs suggest the current media's base name with a `.tfv` extension.
 - Per-user Windows video context-menu registration and removal in Preferences.
+- Explorer opens reuse FrameViewer in the current Windows session. Preferences can keep the app ready in the notification area after the window closes.
 - Optional Debug Mode with live process RAM, dedicated VRAM, and shared GPU memory.
 - Dark/light themes, configurable keyboard shortcuts, fullscreen, and always on top.
 

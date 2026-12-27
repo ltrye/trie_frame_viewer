@@ -171,9 +171,9 @@ to the original press position. Viewer right-dragging pauses playback; middle-dr
 ### Latest target wins
 
 `PlayerController.seekTimeline(frame)` preserves transport state, while
-`seek(frame, true)` uses the paused-scrub policy for viewer right-drags and stepping.
-Both update the selected frame number immediately and record the latest target.
-A single-shot 16 ms timer batches drag requests.
+`seek(frame, true)` uses the paused-scrub policy for viewer right-drags.
+Both update the selected frame number immediately. The first preview and RAM
+hits are submitted immediately. A single-shot 16 ms timer batches other inputs.
 New mouse events update the target without restarting an already running timer,
 so this does not wait for the user to stop moving before issuing work.
 
@@ -192,11 +192,13 @@ set but playback ticks and continuous audio wait; finalization rebases and resum
 the clocks. Paused scrub audio follows delivered previews. The frame number can
 update before its pixels arrive because decoding and presentation are asynchronous.
 
-`MediaWorker` keeps one pending target, overwriting it with newer requests instead
-of queuing every intermediate mouse position. It checks RAM first; a miss invokes
-FFmpeg for the requested pixels. Hits return shared pixels independently of any
-in-flight decode and still update the worker's latest prefetch anchor. Cache
-warming uses the adaptive background policy described above.
+`MediaWorker` keeps one pending target. Large uncached preview moves are paced
+at 16–80 ms between decode starts, based on recent foreground preview cost.
+Moves within the fine-scrub threshold bypass that delay. New targets replace a
+waiting target without pushing its deadline later. RAM hits, playback, keyboard
+steps and exact targets bypass pacing. If playback is active, a committed target
+is accepted before the clock resumes from that frame. Hits update the worker's
+prefetch anchor without waiting for in-flight decoding.
 No synthetic in-between frames are generated.
 
 ## 5. Seeking compressed video and rejecting stale results
@@ -351,3 +353,12 @@ Set `TFV_TRACE_PATH` before launching to buffer a bounded diagnostic JSON trace.
 Close normally to flush it, then use `scripts/analyze_playback_trace.py`. Tracing is
 off by default; frameSwapped markers represent queued presentation, not monitor
 scanout. Dropped events invalidate completeness claims.
+
+The analyzer's `opening` section reports app initialization separately from the
+media request. Each request records worker wait, demux open, stream probe, codec
+and GPU setup, initial decode, pixel transfer, GUI acceptance, and the first
+presentation queue marker for that image when available. Audio preparation is
+reported separately because it overlaps video startup. `preview.defer` counts
+requests held by cold-preview pacing, and `worker.superseded` counts pending
+misses replaced before they started. Project opening timing starts after reading
+and validating the project file, when the media handoff begins.

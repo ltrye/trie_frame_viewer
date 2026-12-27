@@ -1,4 +1,6 @@
 #include "application/PlayerController.h"
+#include "media/PlaybackTrace.h"
+#include "platform/OpenHandoff.h"
 #include "platform/ResourceMonitor.h"
 #include "platform/WindowsIntegration.h"
 #include "presentation/VideoItem.h"
@@ -8,6 +10,7 @@
 #include "../../tests/AppSmoke.h"
 #include "../../tests/PerformanceBench.h"
 #endif
+#include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFile>
@@ -15,11 +18,15 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QJsonDocument>
+#include <QMenu>
+#include <QMessageBox>
 #include <QQmlApplicationEngine>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSystemTrayIcon>
 #include <QTextStream>
 #include <QTimer>
+#include <optional>
 
 static void setApplicationIdentity(QCoreApplication& app) {
     app.setOrganizationName("Trie");
@@ -48,7 +55,8 @@ int main(int argc, char* argv[]) {
         if (QByteArray(argv[i]) == "--register-context-menu" ||
             QByteArray(argv[i]) == "--unregister-context-menu")
             return shellIntegrationCommand(argc, argv);
-    QGuiApplication app(argc, argv);
+    tfv::tracePlayback("app.begin");
+    QApplication app(argc, argv);
     setApplicationIdentity(app);
     app.setWindowIcon(QIcon(":/tfv/branding/fv-icon.svg"));
     QQuickStyle::setStyle("Basic");
@@ -74,6 +82,9 @@ int main(int argc, char* argv[]) {
                       "directory"});
 #endif
     parser.process(app);
+    const auto arguments = parser.positionalArguments();
+    const auto source =
+        arguments.isEmpty() ? QUrl{} : QUrl::fromLocalFile(QFileInfo(arguments.first()).absoluteFilePath());
     QString diagnosticDirectory;
     if (parser.isSet("screenshot"))
         diagnosticDirectory = QFileInfo(parser.value("screenshot")).absolutePath();
@@ -87,6 +98,22 @@ int main(int argc, char* argv[]) {
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, diagnosticDirectory + "/settings");
     }
+    std::optional<tfv::OpenHandoff> handoff;
+    if (diagnosticDirectory.isEmpty()) {
+        handoff.emplace();
+        switch (handoff->start(source)) {
+        case tfv::OpenHandoff::Result::Forwarded:
+            return 0;
+        case tfv::OpenHandoff::Result::Unavailable:
+            QMessageBox::warning(nullptr, QObject::tr("Trie FrameViewer"),
+                                 QObject::tr("The open request could not be confirmed. Check the existing "
+                                             "FrameViewer window and try again if needed."));
+            return 2;
+        case tfv::OpenHandoff::Result::Listening:
+            break;
+        }
+    }
+    const bool backgroundAvailable = handoff.has_value() && QSystemTrayIcon::isSystemTrayAvailable();
     tfv::Preferences preferences;
 #ifdef TFV_DEVELOPMENT_TESTS
     if (parser.isSet("benchmark")) {
@@ -97,14 +124,12 @@ int main(int argc, char* argv[]) {
 #endif
     tfv::PlayerController player(preferences);
     tfv::ResourceMonitor resourceMonitor(preferences.integer("debugRefreshIntervalMs"));
-    resourceMonitor.setEnabled(preferences.debugMode());
-    QObject::connect(&preferences, &tfv::Preferences::debugModeChanged, &resourceMonitor,
-                     [&] { resourceMonitor.setEnabled(preferences.debugMode()); });
     tfv::WindowsIntegration windowsIntegration;
     QQmlApplicationEngine engine;
     engine.setInitialProperties({{"player", QVariant::fromValue(&player)},
                                  {"preferences", QVariant::fromValue(&preferences)},
                                  {"resourceMonitor", QVariant::fromValue(&resourceMonitor)},
+                                 {"backgroundAvailable", backgroundAvailable},
                                  {"windowsIntegration", QVariant::fromValue(&windowsIntegration)}});
     QObject::connect(
         &engine, &QQmlApplicationEngine::objectCreationFailed, &app, [] { QCoreApplication::exit(1); },
@@ -113,18 +138,57 @@ int main(int argc, char* argv[]) {
     if (engine.rootObjects().isEmpty())
         return 1;
     auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    const auto updateMonitor = [&] {
+        resourceMonitor.setEnabled(window->isVisible() && preferences.debugMode());
+    };
+    QObject::connect(&preferences, &tfv::Preferences::debugModeChanged, &resourceMonitor, updateMonitor);
+    QObject::connect(window, &QWindow::visibleChanged, &resourceMonitor, updateMonitor);
+    updateMonitor();
     tfv::connectWindowDiagnostics(*window, resourceMonitor);
     for (auto* surface : window->findChildren<tfv::VideoItem*>())
         QObject::connect(&player, &tfv::PlayerController::frameReady, surface, &tfv::VideoItem::setFrame);
-    const auto arguments = parser.positionalArguments();
-    if (!arguments.isEmpty()) {
-        const QUrl source = QUrl::fromLocalFile(QFileInfo(arguments.first()).absoluteFilePath());
-        if (arguments.first().endsWith(".tfv", Qt::CaseInsensitive) ||
-            arguments.first().endsWith(".tfv.autosave", Qt::CaseInsensitive))
-            player.openProject(source);
-        else
-            player.openMedia(source);
+    tfv::tracePlayback("app.uiReady");
+    const auto restoreWindow = [window] {
+        if (window->visibility() == QWindow::Minimized)
+            window->setWindowStates(window->windowStates() & ~Qt::WindowMinimized);
+        if (!window->isVisible())
+            window->show();
+        window->raise();
+        window->requestActivate();
+    };
+    const auto deliverOpen = [window](const QUrl& url) {
+        QMetaObject::invokeMethod(window, "openExternalUrl", Q_ARG(QVariant, QVariant::fromValue(url)));
+    };
+    if (handoff)
+        QObject::connect(&*handoff, &tfv::OpenHandoff::requested, window,
+                         [restoreWindow, deliverOpen](const QUrl& url) {
+                             tfv::tracePlayback("open.handoffReceived");
+                             restoreWindow();
+                             if (!url.isEmpty())
+                                 deliverOpen(url);
+                         });
+    QMenu trayMenu;
+    QSystemTrayIcon tray(app.windowIcon());
+    if (backgroundAvailable) {
+        tray.setToolTip(QObject::tr("Trie FrameViewer"));
+        tray.setContextMenu(&trayMenu);
+        trayMenu.addAction(QObject::tr("Show FrameViewer"), window, restoreWindow);
+        trayMenu.addAction(QObject::tr("Exit"), window,
+                           [window] { QMetaObject::invokeMethod(window, "exitApplication"); });
+        QObject::connect(&tray, &QSystemTrayIcon::activated, window, [restoreWindow](auto reason) {
+            if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
+                restoreWindow();
+        });
+        const auto updateTray = [&] {
+            tray.setVisible(preferences.keepRunningInBackground() && !window->isVisible());
+            if (tray.isVisible())
+                window->releaseResources();
+        };
+        QObject::connect(window, &QWindow::visibleChanged, &tray, updateTray);
+        QObject::connect(&preferences, &tfv::Preferences::keepRunningInBackgroundChanged, &tray, updateTray);
     }
+    if (!source.isEmpty())
+        deliverOpen(source);
     if (parser.isSet("screenshot")) {
         const QString path = parser.value("screenshot");
         QTimer::singleShot(

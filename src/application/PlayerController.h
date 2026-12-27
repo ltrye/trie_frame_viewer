@@ -152,6 +152,7 @@ class PlayerController final : public QObject {
     void setZoom(double value);
     void setAudioOffsetMs(int value);
     Q_INVOKABLE void openMedia(const QUrl& url);
+    Q_INVOKABLE void unloadMedia();
     Q_INVOKABLE void openProject(const QUrl& url);
     Q_INVOKABLE void relinkMedia(const QUrl& url);
     Q_INVOKABLE bool saveProject(const QUrl& url);
@@ -188,7 +189,9 @@ class PlayerController final : public QObject {
   private:
     ClipExportRequest exportRequest(int start, int end) const;
     void seek(int frame, bool withAudio, bool preservePlayback);
+    void seekWithAudio(int frame);
     void open(const QString& path, bool project);
+    void resetMedia(const QString& path, bool project);
     void pause();
     void play(int direction);
     void tick();
@@ -214,6 +217,7 @@ class PlayerController final : public QObject {
     quint64 m_generation = 0, m_transportEpoch = 0;
     quint64 m_presentedRequestSerial = 0;
     quint64 m_pendingInputSerial = 0;
+    quint64 m_playingSeekSerial = 0, m_openTraceSerial = 0;
     int m_requestedFrame = 0;
     int m_scrubDirection = 1;
     int m_presentedFrame = -1;

@@ -44,6 +44,8 @@ PlayerController::PlayerController(Preferences& preferences, QObject* parent)
     connect(&m_worker, &MediaWorker::opened, this, [this](quint64 gen, MediaInfo info) {
         if (gen != m_generation)
             return;
+        if (m_openTraceSerial)
+            tracePlayback("open.guiReady", m_openTraceSerial);
         m_info = info;
         m_loaded = true;
         m_loading = false;
@@ -89,8 +91,16 @@ PlayerController::PlayerController(Preferences& preferences, QObject* parent)
                     return;
                 m_presentedFrame = index;
                 m_presentedRequestSerial = serial;
+                if (m_openTraceSerial) {
+                    tracePlayback("open.firstAccepted", m_openTraceSerial, index, qint64(image.identity()));
+                    m_openTraceSerial = 0;
+                }
                 tracePlayback("gui.accepted", serial, index);
                 emit frameReady(image);
+                if (serial == m_playingSeekSerial && m_playingSeekSerial) {
+                    m_playingSeekSerial = 0;
+                    resetClock();
+                }
             });
     connect(&m_worker, &MediaWorker::cacheUpdated, this,
             [this](quint64 gen, qint64 bytes, QVariantList ranges) {
@@ -113,9 +123,24 @@ PlayerController::PlayerController(Preferences& preferences, QObject* parent)
             return;
         m_loading = false;
         m_loaded = false;
+        if (m_openTraceSerial) {
+            tracePlayback("open.failed", m_openTraceSerial);
+            m_openTraceSerial = 0;
+        }
         fail(text);
         emit mediaChanged();
     });
+    connect(&m_worker, &MediaWorker::frameFailed, this,
+            [this](quint64 gen, quint64 serial, const QString& text) {
+                if (gen != m_generation)
+                    return;
+                if (serial == m_playingSeekSerial && m_playingSeekSerial) {
+                    m_playingSeekSerial = 0;
+                    resetClock();
+                }
+                if (serial >= m_presentedRequestSerial && !text.isEmpty())
+                    setStatus(text);
+            });
     connect(&m_worker, &MediaWorker::warning, this, [this](quint64 gen, const QString& text) {
         if (gen == m_generation)
             setStatus(text);
@@ -228,6 +253,24 @@ void PlayerController::openMedia(const QUrl& url) {
 void PlayerController::open(const QString& path, bool project) {
     if (path.isEmpty())
         return;
+    const auto openTime = PlaybackTrace::global().timeUs();
+    resetMedia(path, project);
+    m_openTraceSerial = openTime >= 0 ? m_worker.reserveRequestSerial() : 0;
+    if (m_openTraceSerial)
+        tracePlayback("open.request", m_openTraceSerial, -1, project, openTime);
+    m_worker.open(path, m_generation, qint64(m_preferences.cacheMiB()) * 1048576,
+                  qint64(m_preferences.integer("audioCacheMiB")) * 1048576, m_openTraceSerial);
+}
+void PlayerController::unloadMedia() {
+    m_pendingState = {};
+    m_pendingProjectPath.clear();
+    resetMedia({}, false);
+    m_worker.open({}, m_generation, qint64(m_preferences.cacheMiB()) * 1048576, 0);
+}
+void PlayerController::resetMedia(const QString& path, bool project) {
+    if (m_openTraceSerial)
+        tracePlayback("open.superseded", m_openTraceSerial);
+    m_openTraceSerial = 0;
     pause();
     m_audio.load({});
     ++m_generation;
@@ -238,7 +281,7 @@ void PlayerController::open(const QString& path, bool project) {
     m_pendingInputSerial = 0;
     m_info = {};
     m_loaded = false;
-    m_loading = true;
+    m_loading = !path.isEmpty();
     m_frame = 0;
     m_mediaPath = path;
     m_projectPath.clear();
@@ -254,7 +297,7 @@ void PlayerController::open(const QString& path, bool project) {
     m_audioOffset = 0;
     m_speed = 1;
     m_error.clear();
-    m_status = project ? "Restoring project…" : "Opening footage…";
+    m_status = path.isEmpty() ? QString{} : project ? "Restoring project…" : "Opening footage…";
     emit frameReady({});
     emit mediaChanged();
     emit positionChanged();
@@ -263,8 +306,6 @@ void PlayerController::open(const QString& path, bool project) {
     emit projectChanged();
     emit cacheChanged();
     emit statusChanged();
-    m_worker.open(path, m_generation, qint64(m_preferences.cacheMiB()) * 1048576,
-                  qint64(m_preferences.integer("audioCacheMiB")) * 1048576);
 }
 void PlayerController::openProject(const QUrl& url) {
     QString path, error;
@@ -374,6 +415,7 @@ void PlayerController::pause() {
     m_scrubSettle.stop();
     m_scrubbing = false;
     m_playing = false;
+    m_playingSeekSerial = 0;
     m_timer.stop();
     m_audio.stop();
     if (wasPlaying || wasScrubbing) {
@@ -384,7 +426,7 @@ void PlayerController::pause() {
 }
 void PlayerController::restartAudio() {
     m_audio.stop();
-    if (m_playing && !m_scrubbing && m_direction > 0)
+    if (m_playing && !m_scrubbing && !m_playingSeekSerial && m_direction > 0)
         m_audio.play(double(m_frame) / m_info.fps - m_audioOffset / 1000., m_speed, m_preferences.volume());
 }
 void PlayerController::resetClock() {
@@ -411,12 +453,11 @@ void PlayerController::play(int direction) {
     m_playing = true;
     ++m_transportEpoch;
     requestFrame(m_frame);
-    resetClock();
     m_timer.start();
     emit playbackChanged();
 }
 void PlayerController::tick() {
-    if (!m_loaded || !m_playing || m_scrubbing)
+    if (!m_loaded || !m_playing || m_scrubbing || m_playingSeekSerial)
         return;
     const double elapsed = m_clock.elapsed() / 1000.;
     int next = m_anchor + int(std::floor(elapsed * m_info.fps * m_speed)) * m_direction;
@@ -447,6 +488,11 @@ void PlayerController::requestFrame(int frame, MediaWorker::RequestKind kind, qu
         tracePlayback("input", requestSerial, frame, int(kind));
     }
     m_requestedFrame = frame;
+    if (m_playing && !m_scrubbing && kind == MediaWorker::RequestKind::Seek) {
+        // Let the selected frame reach presentation before advancing the clock.
+        m_playingSeekSerial = requestSerial;
+        m_audio.stop();
+    }
     m_worker.seek(frame, m_transportEpoch, m_playing && !m_scrubbing ? m_direction : m_scrubDirection, kind,
                   requestSerial);
 }
@@ -455,6 +501,15 @@ void PlayerController::seek(int frame, bool withAudio) {
 }
 void PlayerController::seekTimeline(int frame) {
     seek(frame, true, true);
+}
+void PlayerController::seekWithAudio(int frame) {
+    if (!m_loaded)
+        return;
+    if (m_playing)
+        pause();
+    seek(frame);
+    m_audio.scrub(double(m_frame) / m_info.fps - m_audioOffset / 1000.,
+                  m_preferences.integer("scrubMilliseconds"), m_preferences.volume());
 }
 void PlayerController::seek(int frame, bool withAudio, bool preservePlayback) {
     if (!m_loaded)
@@ -480,16 +535,24 @@ void PlayerController::seek(int frame, bool withAudio, bool preservePlayback) {
     if (withAudio) {
         if (m_pendingInputSerial)
             tracePlayback("input.coalesced", m_pendingInputSerial, value);
-        m_pendingInputSerial = inputSerial;
+        m_pendingInputSerial = 0;
+        const bool firstPreview = !m_scrubbing;
         if (!m_scrubbing) {
             // Start one preview session, rather than cancelling the decoder at
             // every batch. The worker keeps only the latest pending target.
             m_scrubbing = true;
+            m_playingSeekSerial = 0;
             ++m_transportEpoch;
             m_audio.stop();
         }
         m_requestedFrame = value;
         m_scrubSettle.start();
+        if (firstPreview || m_worker.hasCachedFrame(m_generation, value)) {
+            m_scrubRequests.stop();
+            requestFrame(value, MediaWorker::RequestKind::Preview, inputSerial);
+            return;
+        }
+        m_pendingInputSerial = inputSerial;
         if (!m_scrubRequests.isActive())
             m_scrubRequests.start();
         return;
@@ -502,8 +565,6 @@ void PlayerController::seek(int frame, bool withAudio, bool preservePlayback) {
     m_pendingInputSerial = 0;
     ++m_transportEpoch;
     requestFrame(value, MediaWorker::RequestKind::Seek, inputSerial);
-    if (m_playing)
-        resetClock();
 }
 void PlayerController::flushScrub() {
     if (m_loaded && m_scrubbing && m_pendingInputSerial) {
@@ -522,9 +583,7 @@ void PlayerController::finishScrub() {
     m_pendingInputSerial = 0;
     ++m_transportEpoch;
     requestFrame(m_frame);
-    if (m_playing)
-        resetClock();
-    else
+    if (!m_playing)
         m_audio.scrub(double(m_frame) / m_info.fps - m_audioOffset / 1000.,
                       m_preferences.integer("scrubMilliseconds"), m_preferences.volume());
 }
@@ -568,8 +627,7 @@ void PlayerController::activateBookmark(const QString& id) {
     const auto* b = m_bookmarks.find(id);
     if (!b)
         return;
-    pause();
-    seek(b->frame, true);
+    seekWithAudio(b->frame);
 }
 void PlayerController::addBookmark(const QString& color) {
     if (m_loaded)
@@ -631,17 +689,17 @@ void PlayerController::execute(const QString& action) {
     else if (action == "forward")
         play(1);
     else if (action == "previousFrame")
-        seek(m_frame - 1, true);
+        seekWithAudio(m_frame - 1);
     else if (action == "nextFrame")
-        seek(m_frame + 1, true);
+        seekWithAudio(m_frame + 1);
     else if (action == "rangeStart")
         setRange(m_frame, std::max(m_frame, m_out));
     else if (action == "rangeEnd")
         setRange(std::min(m_in, m_frame), m_frame);
     else if (action == "previousBookmark")
-        seek(m_bookmarks.adjacentFrame(m_frame, false), true);
+        seekWithAudio(m_bookmarks.adjacentFrame(m_frame, false));
     else if (action == "nextBookmark")
-        seek(m_bookmarks.adjacentFrame(m_frame, true), true);
+        seekWithAudio(m_bookmarks.adjacentFrame(m_frame, true));
     else if (action == "resetView")
         resetView();
     else if (action == "flipHorizontal")

@@ -1,4 +1,5 @@
 #include "application/PlayerController.h"
+#include "media/ColdScrubPolicy.h"
 #include "media/FrameRepository.h"
 #include "media/MediaWorker.h"
 #include "media/PlaybackTrace.h"
@@ -15,6 +16,77 @@
 class OptimizationTests : public QObject {
     Q_OBJECT
   private slots:
+    void coldPreviewDeadlineAdaptsWithoutDelayingFirstOrFinePreview() {
+        using namespace std::chrono_literals;
+        tfv::ColdScrubPolicy policy;
+        const auto start = tfv::ColdScrubPolicy::Clock::now();
+        QCOMPARE(policy.deadline(1, false), tfv::ColdScrubPolicy::Clock::time_point::min());
+        policy.start(1, start);
+        policy.observe(40ms);
+        QCOMPARE(policy.deadline(1, false), start + 50ms);
+        QCOMPARE(policy.deadline(1, true), tfv::ColdScrubPolicy::Clock::time_point::min());
+        QCOMPARE(policy.deadline(2, false), tfv::ColdScrubPolicy::Clock::time_point::min());
+        policy.observe(200ms);
+        QCOMPARE(policy.deadline(1, false), start + 75ms);
+        policy.observe(200ms);
+        QCOMPARE(policy.deadline(1, false), start + 80ms);
+        for (int i = 0; i < 8; ++i)
+            policy.observe(2ms);
+        QCOMPARE(policy.deadline(1, false), start + 16ms);
+    }
+
+    void uncachedTimelineReleaseIsShownBeforePlaybackAdvances() {
+        const auto path = qEnvironmentVariable("TFV_STRESS_MEDIA");
+        if (path.isEmpty())
+            QSKIP("Set TFV_STRESS_MEDIA to the long-GOP 1080p fixture");
+        QTemporaryDir settings;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+        tfv::Preferences preferences;
+        preferences.setCacheMiB(64);
+        preferences.setVolume(0);
+        QSemaphore entered, resume;
+        std::atomic<bool> blocked{false};
+        tfv::PlayerController player(preferences);
+        auto* worker = player.findChild<tfv::MediaWorker*>();
+        QVERIFY(worker);
+        const int target = 180;
+        const auto connection = QObject::connect(
+            worker, &tfv::MediaWorker::decodeStarted, worker,
+            [&](quint64, int index) {
+                if (index == target && !blocked.exchange(true)) {
+                    entered.release();
+                    resume.tryAcquire(1, 2000);
+                }
+            },
+            Qt::DirectConnection);
+        const auto release = qScopeGuard([&] {
+            QObject::disconnect(connection);
+            resume.release();
+        });
+        player.openMedia(QUrl::fromLocalFile(path));
+        QTRY_VERIFY_WITH_TIMEOUT(player.presentedFrame() == 0, 3000);
+        player.execute("forward");
+        player.seekTimeline(target);
+        player.finishScrub();
+        QTRY_VERIFY_WITH_TIMEOUT(entered.available() > 0, 1000);
+        QSignalSpy frames(&player, &tfv::PlayerController::frameReady);
+        QTest::qWait(130);
+        QVERIFY(player.playing());
+        QCOMPARE(player.currentFrame(), target);
+        QVERIFY(frames.isEmpty());
+        resume.release();
+        QTRY_VERIFY_WITH_TIMEOUT(!frames.isEmpty(), 3000);
+        const auto actual = qvariant_cast<tfv::VideoFrame>(frames.first().first());
+        QCOMPARE(actual.sourceIndex(), target);
+        tfv::Decoder reference;
+        QString error;
+        QVERIFY(reference.open(path, error));
+        QCOMPARE(actual.toImage(), reference.frame(target, error));
+        QTRY_VERIFY_WITH_TIMEOUT(player.currentFrame() > target, 1000);
+        QVERIFY(player.cacheUsedMiB() <= 64.);
+    }
+
     void repositoryInvalidatesSourcesAndKeepsSharedPixelsAlive() {
         tfv::FrameRepository repository(800);
         repository.invalidate(1);

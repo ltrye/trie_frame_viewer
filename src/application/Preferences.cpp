@@ -98,6 +98,15 @@ QString Preferences::theme() const {
 bool Preferences::debugMode() const {
     return m_settings.value("debugMode", m_defaults.value("debugMode").toBool()).toBool();
 }
+bool Preferences::keepRunningInBackground() const {
+    return m_settings.value("keepRunningInBackground", m_defaults.value("keepRunningInBackground")).toBool();
+}
+void Preferences::setKeepRunningInBackground(bool enabled) {
+    if (keepRunningInBackground() == enabled)
+        return;
+    m_settings.setValue("keepRunningInBackground", enabled);
+    emit keepRunningInBackgroundChanged();
+}
 void Preferences::setDebugMode(bool enabled) {
     if (debugMode() == enabled)
         return;

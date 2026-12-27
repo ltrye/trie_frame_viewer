@@ -9,6 +9,7 @@ Controls.Dialog {
     required property var preferences
     required property var player
     required property var windowsIntegration
+    property bool backgroundAvailable: false
     onOpened: windowsIntegration.refresh()
     function openTab(index) {
         tabs.currentIndex = index;
@@ -77,6 +78,21 @@ Controls.Dialog {
                 }
                 SectionLabel {
                     text: qsTr("WINDOWS INTEGRATION")
+                }
+                Controls.CheckBox {
+                    visible: settings.backgroundAvailable
+                    text: qsTr("Keep FrameViewer running in the background")
+                    checked: preferences.keepRunningInBackground
+                    onToggled: preferences.keepRunningInBackground = checked
+                }
+                Text {
+                    visible: settings.backgroundAvailable && preferences.keepRunningInBackground
+                    Layout.fillWidth: true
+                    text: qsTr("Closing the window releases the current video and leaves FrameViewer ready in the notification area. Use File → Exit to quit.")
+                    wrapMode: Text.WordWrap
+                    color: Theme.secondary
+                    font.family: Theme.font
+                    font.pixelSize: Theme.textBody
                 }
                 Controls.Button {
                     objectName: "registerContextMenuButton"
